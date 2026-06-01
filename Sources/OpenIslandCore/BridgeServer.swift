@@ -214,6 +214,28 @@ public final class BridgeServer: @unchecked Sendable {
             }
 
             do {
+                // Peer-credential gate: the Unix socket lives in a per-user
+                // directory, but a hostile local process could still connect
+                // and forge approvals/events.  Reject any peer whose effective
+                // uid differs from ours before the client is registered.
+                var peerEUID: uid_t = 0
+                var peerEGID: gid_t = 0
+                guard getpeereid(clientFileDescriptor, &peerEUID, &peerEGID) == 0 else {
+                    FileHandle.standardError.write(
+                        Data("[OpenIsland] bridge: rejecting client, getpeereid failed (errno \(errno))\n".utf8)
+                    )
+                    close(clientFileDescriptor)
+                    continue
+                }
+
+                guard peerEUID == getuid() else {
+                    FileHandle.standardError.write(
+                        Data("[OpenIsland] bridge: rejecting client from foreign uid \(peerEUID) (expected \(getuid()))\n".utf8)
+                    )
+                    close(clientFileDescriptor)
+                    continue
+                }
+
                 try disableSocketSigPipe(clientFileDescriptor)
                 try makeSocketNonBlocking(clientFileDescriptor)
                 configureClient(fileDescriptor: clientFileDescriptor)

@@ -45,6 +45,7 @@ public enum BridgeTransportError: Error, LocalizedError {
     case listenerFailed(String)
     case socketPathTooLong
     case systemCallFailed(String, Int32)
+    case writeWouldBlock
 
     public var errorDescription: String? {
         switch self {
@@ -64,6 +65,8 @@ public enum BridgeTransportError: Error, LocalizedError {
             "The Unix socket path is too long for `sockaddr_un`."
         case let .systemCallFailed(name, code):
             "\(name) failed with errno \(code)."
+        case .writeWouldBlock:
+            "The bridge transport could not flush a write within the allotted time (slow or stuck client)."
         }
     }
 }
@@ -424,6 +427,21 @@ func disableSocketSigPipe(_ fileDescriptor: Int32) throws {
 func writeAll(_ data: Data, to fileDescriptor: Int32) throws {
     var remaining = data[...]
 
+    // The socket is non-blocking, so a full send buffer surfaces as
+    // EAGAIN/EWOULDBLOCK.  writeAll runs synchronously on the bridge's single
+    // serial queue (see BridgeServer.send/broadcast), so an unbounded retry
+    // loop on a slow/stuck client would head-of-line stall accept + every
+    // other client's reads and writes.  Bound the accumulated backoff to a
+    // hard ceiling; once exceeded we throw writeWouldBlock and the caller
+    // drops the offending client via its removeClient-on-throw path instead of
+    // spinning the shared queue forever.
+    //
+    // Ceiling: ~250 ms total. We back off 1 ms per stall (matching the prior
+    // cadence) and abort once cumulative sleep time crosses the deadline.
+    let maxBackoffMicroseconds: UInt64 = 250_000
+    let stepMicroseconds: useconds_t = 1_000
+    var accumulatedBackoffMicroseconds: UInt64 = 0
+
     while !remaining.isEmpty {
         let bytesWritten = remaining.withUnsafeBytes { rawBuffer -> Int in
             let baseAddress = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self)
@@ -432,11 +450,18 @@ func writeAll(_ data: Data, to fileDescriptor: Int32) throws {
 
         if bytesWritten > 0 {
             remaining.removeFirst(bytesWritten)
+            // Forward progress resets the backoff budget: a client draining
+            // slowly but steadily should not be dropped mid-message.
+            accumulatedBackoffMicroseconds = 0
             continue
         }
 
         if bytesWritten == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-            usleep(1_000)
+            if accumulatedBackoffMicroseconds >= maxBackoffMicroseconds {
+                throw BridgeTransportError.writeWouldBlock
+            }
+            usleep(stepMicroseconds)
+            accumulatedBackoffMicroseconds += UInt64(stepMicroseconds)
             continue
         }
 
