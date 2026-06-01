@@ -41,3 +41,28 @@ jobs:
       # Bundle structure is verified inside package-app.sh itself.
       # No separate verify step needed — the script exits non-zero on
       # missing files.
+
+  ios-compile:
+    runs-on: macos-26
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      # Compile-only guard for the iOS app target. This does NOT run tests;
+      # it exists purely to fail the build if the iOS companion stops
+      # compiling. The scheme name matches the `OpenIslandMobile` native
+      # target in ios/OpenIslandMobile.xcodeproj (Xcode auto-generates a
+      # scheme per target). The generic iOS destination compiles for device
+      # without requiring a simulator runtime.
+      - name: Build iOS app (compile-only)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project ios/OpenIslandMobile.xcodeproj \
+            -scheme OpenIslandMobile \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
