@@ -211,16 +211,39 @@ struct IslandPanelView: View {
         let openedWidth = max(0, layoutWidth - outerHorizontalPadding)
         let openedHeight = max(closedNotchHeight, layoutHeight - outerBottomPadding)
 
+        // Closed-pill geometry that seeds the morph at progress 0. The body
+        // grows from this to the opened panel; mass is conserved because the
+        // SAME ink surface (morphBody) animates its frame + radii rather than
+        // cross-fading two separate shapes.
+        let closedWidth = min(closedSurfaceWidth, openedWidth)
+        let closedHeight = closedNotchHeight
+
+        // Continuous expansion progress: 1 when opened, 0 otherwise. The
+        // surrounding `.animation(notchTransitionAnimation)` tweens this so the
+        // interpolated frame/radii travel on the open/close spring.
+        let progress: CGFloat = usesOpenedVisualState ? 1 : 0
+        let bodyWidth = lerp(closedWidth, openedWidth, progress)
+        let bodyHeight = lerp(closedHeight, openedHeight, progress)
+
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
+                // Single mass-conserving ink body. Mounted whenever the opened
+                // content is mounted so the geometry tween has both endpoints;
+                // when fully closed the closed pill's own ink stands in.
                 if shouldRenderOpenedSurface {
+                    morphBody(
+                        width: bodyWidth,
+                        height: bodyHeight,
+                        progress: progress
+                    )
+
                     openedSurface(width: openedWidth, height: openedHeight)
-                        .opacity(usesOpenedVisualState ? 1 : 0)
+                        .opacity(openedContentOpacity(for: progress))
                         .allowsHitTesting(usesOpenedVisualState)
                 }
 
                 v6ClosedSurface()
-                    .opacity(usesOpenedVisualState ? 0 : 1)
+                    .opacity(closedContentOpacity(for: progress))
                     .allowsHitTesting(!usesOpenedVisualState)
             }
             .frame(maxWidth: .infinity, alignment: .top)
@@ -240,6 +263,81 @@ struct IslandPanelView: View {
                 model.notchOpen(reason: .click)
             }
         }
+    }
+
+    /// Linear interpolation helper for the morph endpoints.
+    private func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
+        a + (b - a) * max(0, min(1, t))
+    }
+
+    /// Closed content (pill glyph/label) fades out across the first slice of
+    /// the morph so the body is still pill-sized while the glyph hands off.
+    private func closedContentOpacity(for progress: CGFloat) -> Double {
+        Double(max(0, min(1, 1 - (progress * 2.4))))
+    }
+
+    /// Opened content (header/list) fades in over the back half of the morph,
+    /// once the body has grown enough to hold it — the Dynamic-Island handoff.
+    private func openedContentOpacity(for progress: CGFloat) -> Double {
+        Double(max(0, min(1, (progress - 0.55) / 0.45)))
+    }
+
+    /// Width of the closed pill body. Mirrors `V6ClosedPill`'s notch-aligned
+    /// outer width (88 + physical notch) so the morph starts exactly where the
+    /// pill sits. On external displays the simulated notch width is the
+    /// sensible standalone seed for the closed body's center mass.
+    private var closedSurfaceWidth: CGFloat {
+        let physicalNotchWidth = targetOverlayScreen?.notchSize.width ?? NSScreen.externalDisplayNotchWidth
+        if isExternalDisplayPlacement {
+            return max(70, NSScreen.externalDisplayNotchWidth)
+        }
+        // MacBook closed pill outer width = 44 + physicalNotchWidth + 44.
+        return 88 + physicalNotchWidth
+    }
+
+    // MARK: - Morph body
+
+    /// The single ink surface that physically grows from pill to panel. It owns
+    /// the opaque ink fill, the elevation shadow, and the hairline stroke. The
+    /// closed pill and opened content layers ride on top and cross-fade keyed
+    /// to the same `progress`, so this surface is the mass-conserving morph.
+    @ViewBuilder
+    private func morphBody(width: CGFloat, height: CGFloat, progress: CGFloat) -> some View {
+        let surfaceShape = OpenedIslandSurfaceShape(
+            topProfile: usesNotchAwareOpenedHeader ? .notch : .topBar,
+            bottomCornerRadius: NotchShape.openedBottomRadius,
+            closedBottomRadius: closedNotchHeight / 2,
+            morphProgress: progress
+        )
+
+        // Contact shadow blends from the closed-pill elevation (only meaningful
+        // off the physical notch) toward the opened panel elevation, so the
+        // surface never pops its shadow at the open/close boundary.
+        let closedShadowOpacity: CGFloat = isExternalDisplayPlacement ? 0.35 : 0.0
+
+        surfaceShape
+            .fill(V6Palette.ink)
+            .frame(width: width, height: height)
+            // Near-field contact shadow (panel elevation), faded over the
+            // closed-pill contact shadow as the body expands.
+            .shadow(
+                color: .black.opacity(Double(lerp(closedShadowOpacity, 0.5, progress))),
+                radius: lerp(8, 4, progress),
+                x: 0,
+                y: lerp(4, 2, progress)
+            )
+            // Far ambient shadow only matters once expanded.
+            .shadow(
+                color: .black.opacity(0.25 * Double(progress)),
+                radius: 18,
+                x: 0,
+                y: 10
+            )
+            .overlay {
+                surfaceShape
+                    .stroke(Color.white.opacity(0.07 * Double(progress)), lineWidth: 1)
+            }
+            .frame(maxWidth: .infinity, alignment: .top)
     }
 
     private func syncOpenedSurfaceMount(with status: NotchStatus, immediate: Bool = false) {
@@ -293,47 +391,31 @@ struct IslandPanelView: View {
         .shadow(color: .black.opacity(isExternalDisplayPlacement ? 0.35 : 0), radius: 8, x: 0, y: 4)
     }
 
-    // MARK: - Opened surface
+    // MARK: - Opened content layer
 
+    /// Opened header + session list. This is now ONLY the content; the opaque
+    /// ink body, shadow, and hairline stroke live on `morphBody`, which grows
+    /// underneath. Rendered at the opened geometry and faded in via
+    /// `openedContentOpacity`, then clipped to the (fully-opened) panel shape so
+    /// list edges respect the panel curve.
     @ViewBuilder
     private func openedSurface(width openedWidth: CGFloat, height openedHeight: CGFloat) -> some View {
-        let horizontalInset = 0.0
-        let bottomInset = 0.0
-        let surfaceWidth = openedWidth + (horizontalInset * 2)
-        let surfaceHeight = openedHeight + bottomInset
         let surfaceShape = OpenedIslandSurfaceShape(
             topProfile: usesNotchAwareOpenedHeader ? .notch : .topBar
         )
 
-        ZStack(alignment: .top) {
-            surfaceShape
-                .fill(V6Palette.ink)
-                .frame(width: surfaceWidth, height: surfaceHeight)
-                // Two-layer elevation so the panel reads as a real floating
-                // surface instead of flat ink. Insets reserved by
-                // IslandChromeMetrics (18h / 22b) already budget for this.
-                .shadow(color: .black.opacity(0.5), radius: 4, x: 0, y: 2)
-                .shadow(color: .black.opacity(0.25), radius: 18, x: 0, y: 10)
+        VStack(spacing: 0) {
+            openedHeaderContent
+                .frame(height: closedNotchHeight)
 
-            VStack(spacing: 0) {
-                openedHeaderContent
-                    .frame(height: closedNotchHeight)
-
-                openedContent
-                    .frame(width: openedWidth)
-                    .frame(maxHeight: max(0, openedHeight - closedNotchHeight), alignment: .top)
-                    .clipped()
-            }
-            .frame(width: openedWidth, height: openedHeight, alignment: .top)
-            .padding(.horizontal, horizontalInset)
-            .padding(.bottom, bottomInset)
-            .clipShape(surfaceShape)
-            .overlay {
-                surfaceShape
-                    .stroke(Color.white.opacity(0.07), lineWidth: 1)
-            }
+            openedContent
+                .frame(width: openedWidth)
+                .frame(maxHeight: max(0, openedHeight - closedNotchHeight), alignment: .top)
+                .clipped()
         }
-        .frame(width: surfaceWidth, height: surfaceHeight, alignment: .top)
+        .frame(width: openedWidth, height: openedHeight, alignment: .top)
+        .clipShape(surfaceShape)
+        .frame(width: openedWidth, height: openedHeight, alignment: .top)
     }
 
     // MARK: - Closed state
