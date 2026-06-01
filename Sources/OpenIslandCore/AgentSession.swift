@@ -75,6 +75,14 @@ public enum AgentTool: String, CaseIterable, Codable, Sendable {
     /// variant (and reused by v7 session rows / notifications later).
     /// Palette is hard-coded from the v6 Claude Design handoff so every
     /// surface that tags an agent by color agrees.
+    ///
+    /// - Contract: the returned string is ALWAYS a well-formed `#RRGGBB`
+    ///   value (leading `#`, exactly six lowercase hex digits). The `switch`
+    ///   is exhaustive over `AgentTool` with no `default`, so adding a new
+    ///   case forces the author to supply a literal here. Callers building a
+    ///   `Color(hex:)` may rely on this and treat any parse failure as a
+    ///   programmer error rather than a runtime fallback. Use
+    ///   `AgentTool.isValidBrandColorHex(_:)` in tests to assert the contract.
     public var brandColorHex: String {
         switch self {
         case .claudeCode: "#d97742"
@@ -88,6 +96,15 @@ public enum AgentTool: String, CaseIterable, Codable, Sendable {
         case .codebuddy:  "#fca5a5"
         case .kimiCLI:    "#fde047"
         }
+    }
+
+    /// Validates that a string satisfies the `brandColorHex` contract:
+    /// a leading `#` followed by exactly six hexadecimal digits.
+    /// Intended for tests asserting every `AgentTool` case stays well-formed.
+    static func isValidBrandColorHex(_ value: String) -> Bool {
+        guard value.count == 7, value.hasPrefix("#") else { return false }
+        let digits = value.dropFirst()
+        return digits.count == 6 && digits.allSatisfy(\.isHexDigit)
     }
 }
 

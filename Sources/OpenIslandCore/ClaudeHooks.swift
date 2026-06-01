@@ -879,7 +879,20 @@ public extension ClaudeHookPayload {
     }
 
     /// Resolves the `AgentTool` for this payload based on `hookSource`.
-    /// Defaults to `.claudeCode` for unknown or nil sources.
+    ///
+    /// A `nil` source is the legitimate Claude Code path (the canonical
+    /// installer omits `hook_source`), so it maps to `.claudeCode` silently.
+    ///
+    /// A *non-nil but unrecognized* source — a typo or a newly added
+    /// `--source` value we don't yet handle — also falls back to
+    /// `.claudeCode` so the session still surfaces, but we log it to stderr
+    /// first. Without this, an unknown source would silently impersonate
+    /// Claude in the UI with no diagnostic trail.
+    ///
+    /// `AgentTool` is a `String`-backed `Codable` enum switched exhaustively
+    /// in many places (and persisted), so introducing a dedicated `.unknown`
+    /// case here would be invasive and could break decode of existing
+    /// sessions; the logged fallback is the conservative choice.
     var resolvedAgentTool: AgentTool {
         switch hookSource {
         case "qoder":
@@ -892,7 +905,16 @@ public extension ClaudeHookPayload {
             return .codebuddy
         case "kimi":
             return .kimiCLI
-        default:
+        case nil:
+            // Canonical Claude Code installer: no hook_source field present.
+            return .claudeCode
+        case let unrecognized?:
+            // Fallback for an unrecognized source. Surface it so the silent
+            // impersonation is diagnosable, then default to Claude so the
+            // session is not dropped.
+            FileHandle.standardError.write(
+                Data("[OpenIsland] ClaudeHooks: unrecognized hook_source \"\(unrecognized)\"; defaulting agent to claudeCode\n".utf8)
+            )
             return .claudeCode
         }
     }
