@@ -262,7 +262,40 @@ struct TerminalJumpService {
         self.warpFrontmostChecker = warpFrontmostChecker
     }
 
+    /// Back-compat entry point. Treats the target as local because the
+    /// `JumpTarget` value (defined in `AgentSession.swift`, which this file
+    /// must not edit) carries no remote flag. Callers that know the owning
+    /// `AgentSession.isRemote` should prefer `jump(to:isRemote:)` so the
+    /// remote SSH gate (FIX 1) can fire authoritatively.
     func jump(to target: JumpTarget) throws -> String {
+        try jump(to: target, isRemote: isLikelyRemote(target))
+    }
+
+    /// Jump entry point that accepts the authoritative remote signal from the
+    /// owning session.
+    ///
+    /// REMOTE GATE (SSH): a remote session's `workingDirectory`, `terminalTTY`
+    /// and `terminalSessionID` describe the REMOTE host, not this Mac. Running
+    /// the normal local cwd/TTY resolution against those values would either
+    /// mis-focus an unrelated local pane (a path that coincidentally exists on
+    /// both hosts) or Finder-open a bogus local directory and then claim a
+    /// successful jump. So when `isRemote` is true we skip all local cwd/TTY
+    /// resolution: we make a best-effort activation of the LOCAL terminal app
+    /// that hosts the ssh client (when it is cleanly resolvable from
+    /// `terminalApp`) and return a clear, non-deceptive status string instead
+    /// of a false "Focused" success.
+    ///
+    /// LIMITATION: `JumpTarget` exposes no remote flag and the production call
+    /// site (`AppModel.terminalJumpAction`) does not yet forward
+    /// `AgentSession.isRemote`, so the back-compat `jump(to:)` overload falls
+    /// back to a conservative field heuristic (`isLikelyRemote`). Wiring the
+    /// session's real `isRemote` through to `jump(to:isRemote:)` is the
+    /// authoritative fix and supersedes the heuristic.
+    func jump(to target: JumpTarget, isRemote: Bool) throws -> String {
+        if isRemote {
+            return try jumpToRemoteHostingTerminal(target)
+        }
+
         // tmux sessions: switch pane first, then use the terminal-specific
         // jump to focus the correct window/tab (not just activate the app).
         if let tmuxTarget = target.tmuxTarget, !tmuxTarget.isEmpty {
@@ -385,7 +418,9 @@ struct TerminalJumpService {
                 if let workingDirectory = target.workingDirectory {
                     let opened = jumpToVSCodeFamilyWorkspace(workingDirectory, bundleIdentifier: id)
                     if opened {
-                        return "Focused the matching \(descriptor.displayName) workspace."
+                        // "Opened" not "Focused": the CLI gives no confirmed
+                        // window-focus signal, so we only claim what we know.
+                        return "Opened the matching \(descriptor.displayName) workspace."
                     }
                 }
                 if appIsRunning {
@@ -396,7 +431,9 @@ struct TerminalJumpService {
                 if let workingDirectory = target.workingDirectory {
                     let opened = jumpToJetBrainsProject(workingDirectory, bundleIdentifier: id)
                     if opened {
-                        return "Focused the matching \(descriptor.displayName) project."
+                        // "Opened" not "Focused": LaunchServices routes the
+                        // path to the IDE but returns no focus confirmation.
+                        return "Opened the matching \(descriptor.displayName) project."
                     }
                 }
                 if appIsRunning {
@@ -429,6 +466,63 @@ struct TerminalJumpService {
         }
 
         throw TerminalJumpError.unsupportedTerminal(target.terminalApp)
+    }
+
+    // MARK: - Remote (SSH) gate
+
+    /// Best-effort handling for a remote SSH session. NEVER resolves the
+    /// remote cwd/TTY against the local machine and NEVER Finder-opens the
+    /// path. If the local terminal app hosting the ssh client is cleanly
+    /// resolvable we activate it (so the user lands in front of their SSH
+    /// terminal) and say so; otherwise we return a clear non-success status
+    /// that the UI must not present as a confirmed jump.
+    private func jumpToRemoteHostingTerminal(_ target: JumpTarget) throws -> String {
+        guard let descriptor = resolveTerminalApp(preferredName: target.terminalApp) else {
+            return "Remote session — focus your SSH terminal. (Local terminal app not resolvable.)"
+        }
+
+        let normalizedPreferredName = normalizeTerminalAppName(target.terminalApp)
+        let preferredBundleIdentifier = preferredBundleIdentifierForAlias(
+            for: descriptor,
+            normalizedPreferredName: normalizedPreferredName
+        )
+        let bundleIdentifier = resolveBundleIdentifier(
+            for: descriptor,
+            preferredBundleIdentifier: preferredBundleIdentifier
+        )
+
+        // Only activate if the app is actually present/running — never launch
+        // a fresh window for a remote session, and never fall through to a
+        // local path open.
+        guard appRunningChecker(bundleIdentifier) || applicationResolver(bundleIdentifier) != nil else {
+            return "Remote session — focus your SSH terminal. (\(descriptor.displayName) not running locally.)"
+        }
+
+        try openAction(["-b", bundleIdentifier])
+        return "Remote session — activated \(descriptor.displayName); focus your SSH terminal pane."
+    }
+
+    /// Conservative heuristic used only by the back-compat `jump(to:)`
+    /// overload, which has no authoritative `isRemote` signal. We deliberately
+    /// keep this NARROW (no false positives that would break local jumps):
+    /// the hook payload for an SSH session typically carries a remote-shaped
+    /// session id (e.g. an `ssh`/`tmux@host` style locator) while the cwd does
+    /// not exist on this machine. If a workingDirectory is present and resolves
+    /// locally, we treat the target as local. The authoritative path is to call
+    /// `jump(to:isRemote:)` with `AgentSession.isRemote`.
+    private func isLikelyRemote(_ target: JumpTarget) -> Bool {
+        let sessionID = target.terminalSessionID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let looksRemoteSessionID = sessionID.hasPrefix("ssh:") || sessionID.contains("@")
+        guard looksRemoteSessionID else { return false }
+
+        // If the cwd resolves on THIS machine the locators are local; don't
+        // misclassify as remote.
+        if let cwd = target.workingDirectory, FileManager.default.fileExists(atPath: cwd) {
+            return false
+        }
+        return true
     }
 
     private func jumpToITermSession(_ target: JumpTarget) throws -> Bool {
@@ -477,11 +571,54 @@ struct TerminalJumpService {
         "com.qoder.qoder": "qoder",
     ]
 
+    /// Maps VS Code family bundle identifiers to the on-disk relative path of
+    /// the bundled CLI shim, so we can resolve it via LaunchServices (which
+    /// works regardless of the GUI app's empty `$PATH`) before falling back to
+    /// the user's shell `$PATH`.
+    private static let vscodeFamilyCLIBundlePath: [String: String] = [
+        "com.microsoft.VSCode": "Contents/Resources/app/bin/code",
+        "com.microsoft.VSCodeInsiders": "Contents/Resources/app/bin/code-insiders",
+        "com.todesktop.230313mzl4w4u92": "Contents/Resources/app/bin/cursor",
+        "com.exafunction.windsurf": "Contents/Resources/app/bin/windsurf",
+        "com.trae.app": "Contents/Resources/app/bin/trae",
+        "cn.trae.app": "Contents/Resources/app/bin/trae",
+        "com.qoder.qoder": "Contents/Resources/app/bin/qoder",
+    ]
+
     private func jumpToVSCodeFamilyWorkspace(_ workspacePath: String, bundleIdentifier: String) -> Bool {
         guard let cli = Self.vscodeFamilyCLI[bundleIdentifier] else {
             return false
         }
-        return processRunner(cli, ["-r", workspacePath])
+
+        // Prefer the explicit `--folder-uri` form so the editor reuses the
+        // window already bound to this exact folder rather than guessing from
+        // a bare path; `--reuse-window` avoids spawning a second window when
+        // the folder isn't open yet. This is a best-effort *open*, not a
+        // confirmed focus (VS Code gives no machine-readable focus result).
+        let folderURI = URL(fileURLWithPath: workspacePath).absoluteString
+        let args = ["--reuse-window", "--folder-uri", folderURI]
+
+        // Resolve the CLI shim via the .app bundle first (GUI-launched apps do
+        // not inherit the shell `$PATH`, so a bare `code`/`cursor` name is
+        // often unfound), then fall back to `$PATH` via the env-based runner.
+        if let cliPath = resolveVSCodeFamilyCLIPath(bundleIdentifier: bundleIdentifier),
+           processRunner(cliPath, args) {
+            return true
+        }
+        return processRunner(cli, args)
+    }
+
+    /// Resolves the absolute path to a VS Code family CLI shim by locating the
+    /// installed `.app` bundle through LaunchServices and appending the known
+    /// relative CLI path. Mirrors `weztermFamilyCLIPath`'s bundle-first
+    /// strategy. Returns nil when the bundle or shim cannot be found.
+    private func resolveVSCodeFamilyCLIPath(bundleIdentifier: String) -> String? {
+        guard let relativeCLIPath = Self.vscodeFamilyCLIBundlePath[bundleIdentifier],
+              let appURL = applicationResolver(bundleIdentifier) else {
+            return nil
+        }
+        let cliURL = appURL.appendingPathComponent(relativeCLIPath)
+        return FileManager.default.isExecutableFile(atPath: cliURL.path) ? cliURL.path : nil
     }
 
     // MARK: - JetBrains IDE family
@@ -501,10 +638,39 @@ struct TerminalJumpService {
     ]
 
     private func jumpToJetBrainsProject(_ projectPath: String, bundleIdentifier: String) -> Bool {
+        // Prefer LaunchServices: `open -b <bundleID> <path>` routes the path to
+        // the ALREADY-RUNNING IDE (which raises the existing project window if
+        // the folder is open) and does NOT depend on the shell `$PATH` — so it
+        // survives the GUI-launch empty-PATH problem that breaks Toolbox `idea`
+        // shims. This is a best-effort *open*, not a confirmed window focus.
+        if (try? openAction(["-b", bundleIdentifier, projectPath])) != nil {
+            return true
+        }
+
+        // Fallback: Toolbox/standalone CLI launcher. Resolve the absolute path
+        // first (bundle then `$PATH`); only as a last resort hand the bare CLI
+        // name to the env-based runner.
         guard let cli = Self.jetbrainsCLI[bundleIdentifier] else {
             return false
         }
+        if let cliPath = resolveJetBrainsCLIPath(bundleIdentifier: bundleIdentifier, cliName: cli),
+           processRunner(cliPath, [projectPath]) {
+            return true
+        }
         return processRunner(cli, [projectPath])
+    }
+
+    /// Resolves a JetBrains CLI launcher absolute path. Checks the standard
+    /// Toolbox scripts directory and the common Homebrew/standalone bin paths
+    /// before giving up (callers then fall back to `$PATH`). Mirrors the
+    /// bundle-first resolution used for WezTerm/tmux.
+    private func resolveJetBrainsCLIPath(bundleIdentifier: String, cliName: String) -> String? {
+        let candidates = [
+            NSHomeDirectory() + "/Library/Application Support/JetBrains/Toolbox/scripts/\(cliName)",
+            "/usr/local/bin/\(cliName)",
+            "/opt/homebrew/bin/\(cliName)",
+        ]
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
     }
 
     private func jumpToCmuxTerminal(_ target: JumpTarget) -> Bool {
