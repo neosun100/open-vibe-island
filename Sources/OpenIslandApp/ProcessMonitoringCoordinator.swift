@@ -227,6 +227,21 @@ final class ProcessMonitoringCoordinator {
         state.markSingleSessionAlive(sessionID: sessionID)
     }
 
+    /// Applies both `markSessionAttached` and `markSessionProcessAlive` to a
+    /// caller-owned local `SessionState` copy without touching the global
+    /// `state` accessor. Lets callers (e.g. `AppModel.applyTrackedEvent`)
+    /// batch these mutations into a single write — and therefore a single
+    /// `didSet` snapshot push — instead of firing it once per mutation.
+    /// Behavior matches the two standalone helpers exactly.
+    func applyAttachAndAliveMutations(for event: AgentEvent, into local: inout SessionState) {
+        guard let sessionID = sessionID(for: event) else {
+            return
+        }
+
+        _ = local.reconcileAttachmentStates([sessionID: .attached])
+        local.markSingleSessionAlive(sessionID: sessionID)
+    }
+
     private func sessionID(for event: AgentEvent) -> String? {
         switch event {
         case let .sessionStarted(payload):

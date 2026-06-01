@@ -3,6 +3,24 @@ import Foundation
 import Observation
 import OpenIslandCore
 import SwiftUI
+import os
+
+/// Thread-safe `Int` holder backed by `OSAllocatedUnfairLock` (macOS 13+; this
+/// app targets macOS 14+). Used to expose the live session count to the Watch
+/// HTTP endpoint, which reads it from a non-main NWConnection queue. Marked
+/// `Sendable` so the `@Sendable` provider closure compiles without crossing
+/// the main actor.
+final class AtomicSessionCountBox: Sendable {
+    private let storage = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    func set(_ value: Int) {
+        storage.withLock { $0 = value }
+    }
+
+    func get() -> Int {
+        storage.withLock { $0 }
+    }
+}
 
 extension Notification.Name {
     /// Posted by `AppModel.showOnboarding()` to ask `SettingsView` to
@@ -49,8 +67,19 @@ final class AppModel {
             _cachedSessionBuckets = nil
             pruneAgentsGridObservationTicketsIfNeeded()
             bridgeServer.updateStateSnapshot(state)
+            // Publish the count to a thread-safe box so the Watch HTTP
+            // endpoint's provider closure (invoked from its own NWConnection
+            // queue) can read it without hopping back to the main actor.
+            activeSessionCountBox.set(state.sessions.count)
         }
     }
+
+    /// Thread-safe holder for the live session count, read by the Watch HTTP
+    /// endpoint from a non-main queue. Updated from `state.didSet` on the main
+    /// actor. Lock-protected so the `@Sendable` provider closure never touches
+    /// the main-actor-isolated `SessionState`.
+    @ObservationIgnored
+    private let activeSessionCountBox = AtomicSessionCountBox()
     @ObservationIgnored private var _cachedSessionBuckets: (primary: [AgentSession], overflow: [AgentSession])?
 
     /// Monotonic ticket assigned the first time a session ID shows up in the
@@ -483,12 +512,11 @@ final class AppModel {
             }
         }
 
-        relay.endpoint.activeSessionCountProvider = { [weak self] in
-            // Safe to call from any queue — reads a snapshot count.
-            guard let self else { return 0 }
-            return MainActor.assumeIsolated {
-                self.state.sessions.count
-            }
+        relay.endpoint.activeSessionCountProvider = { [activeSessionCountBox] in
+            // Genuinely safe to call from any queue: reads a lock-protected Int,
+            // never the main-actor-isolated SessionState. The box is updated
+            // from `state.didSet`.
+            activeSessionCountBox.get()
         }
     }
 
@@ -1483,12 +1511,21 @@ final class AppModel {
             return
         }
 
-        state.apply(event)
-        reconcileIslandSurfaceAfterStateChange()
+        // Build the event-apply plus (for bridge ingress) the attach/alive
+        // mutations on a single local copy, then assign `state` once. This
+        // collapses what used to be up to three `state.didSet` fires per event
+        // (apply + markSessionAttached + markSessionProcessAlive) into one
+        // snapshot push. Mirrors the batching already used in
+        // reconcileSessionAttachments. Observable behavior is unchanged — only
+        // the redundant intermediate writes are removed.
+        var batched = state
+        batched.apply(event)
         if ingress == .bridge {
-            monitoring.markSessionAttached(for: event)
-            monitoring.markSessionProcessAlive(for: event)
+            monitoring.applyAttachAndAliveMutations(for: event, into: &batched)
         }
+        state = batched
+
+        reconcileIslandSurfaceAfterStateChange()
         synchronizeSelection()
         discovery.refreshCodexRolloutTracking()
         refreshOverlayPlacementIfVisible()
