@@ -133,6 +133,8 @@
 "settings.sound.notifications" = "Notification Sounds";
 "settings.sound.mute" = "Mute";
 "settings.sound.selectSound" = "Select Sound";
+"settings.sound.preview" = "Preview sound";
+"settings.sound.mutedNote" = "Notifications are muted. Previews still play.";
 
 /* Settings - Setup */
 "settings.tab.setup" = "Setup";

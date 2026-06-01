@@ -294,6 +294,27 @@ struct SoundSettingsPane: View {
         NotificationSoundService.availableSounds()
     }
 
+    /// Lightly humanizes a raw system sound identifier: split on common
+    /// separators and CamelCase boundaries, then capitalize each word.
+    private func displayName(for raw: String) -> String {
+        var spaced = ""
+        for (index, char) in raw.enumerated() {
+            if char == "_" || char == "-" || char == "." {
+                spaced.append(" ")
+            } else if char.isUppercase, index > 0,
+                      let prev = spaced.last, prev != " " {
+                spaced.append(" ")
+                spaced.append(char)
+            } else {
+                spaced.append(char)
+            }
+        }
+        return spaced
+            .split(separator: " ")
+            .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+            .joined(separator: " ")
+    }
+
     var body: some View {
         Form {
             Section(lang.t("settings.sound.notifications")) {
@@ -303,30 +324,58 @@ struct SoundSettingsPane: View {
                 ))
             }
 
-            Section(lang.t("settings.sound.selectSound")) {
+            Section {
                 List(availableSounds, id: \.self) { name in
-                    Button {
-                        model.selectedSoundName = name
-                        NotificationSoundService.play(name)
-                    } label: {
-                        HStack {
-                            Text(name)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if name == model.selectedSoundName {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.blue)
-                                    .fontWeight(.semibold)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    soundRow(name)
+                }
+            } header: {
+                Text(lang.t("settings.sound.selectSound"))
+            } footer: {
+                if model.isSoundMuted {
+                    Text(lang.t("settings.sound.mutedNote"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
         .formStyle(.grouped)
         .navigationTitle(lang.t("settings.tab.sound"))
+    }
+
+    @ViewBuilder
+    private func soundRow(_ name: String) -> some View {
+        let isSelected = name == model.selectedSoundName
+        HStack(spacing: 8) {
+            // Tapping the label/row only changes SELECTION — no auto-play.
+            Button {
+                model.selectedSoundName = name
+            } label: {
+                HStack {
+                    Text(displayName(for: name))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(.blue)
+                            .fontWeight(.semibold)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Dedicated PREVIEW button — always plays on demand, even when
+            // notifications are muted (an explicit tap should make sound).
+            Button {
+                NotificationSoundService.play(name)
+            } label: {
+                Image(systemName: "speaker.wave.2.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(lang.t("settings.sound.preview"))
+        }
+        .opacity(model.isSoundMuted ? 0.6 : 1)
     }
 }
 

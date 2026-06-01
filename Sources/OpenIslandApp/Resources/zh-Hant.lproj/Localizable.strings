@@ -133,6 +133,8 @@
 "settings.sound.notifications" = "通知音效";
 "settings.sound.mute" = "靜音";
 "settings.sound.selectSound" = "選擇音效";
+"settings.sound.preview" = "試聽音效";
+"settings.sound.mutedNote" = "通知已靜音，試聽仍會播放。";
 
 /* Settings - Setup */
 "settings.tab.setup" = "安裝引導";
