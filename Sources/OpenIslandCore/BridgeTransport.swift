@@ -349,7 +349,20 @@ public enum BridgeCodec {
                 let message = try decoder.decode(BridgeEnvelope.self, from: Data(line))
                 messages.append(message)
             } catch {
-                throw BridgeTransportError.malformedEnvelope
+                // Per-line error isolation: NDJSON is a stream of independent
+                // frames, so one corrupt or unknown-schema line must not tear
+                // down a long-lived connection (e.g. an observer event stream).
+                // Skip the bad frame, keep the envelopes decoded so far, and
+                // continue with the next line. A single diagnostic is logged to
+                // stderr rather than throwing `.malformedEnvelope` — strictness-
+                // sensitive callers (e.g. a single request/response client) can
+                // observe an empty result instead. The `.lineTooLong` cap below
+                // remains a throw: it is a DoS guard, not a recoverable parse
+                // error.
+                FileHandle.standardError.write(
+                    Data("OpenIsland bridge: skipping malformed NDJSON line (\(line.count) bytes): \(error)\n".utf8)
+                )
+                continue
             }
         }
 
