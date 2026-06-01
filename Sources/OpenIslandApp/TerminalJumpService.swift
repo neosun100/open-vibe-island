@@ -540,17 +540,109 @@ struct TerminalJumpService {
         }
         guard connectResult == 0 else { return false }
 
-        // Send JSON-RPC surface.focus request.
-        let request = #"{"jsonrpc":"2.0","method":"surface.focus","params":{"surface_id":"\#(surfaceID)"},"id":1}"# + "\n"
-        let sent = request.withCString { ptr in
-            Darwin.send(fd, ptr, strlen(ptr), 0)
-        }
-        guard sent > 0 else { return false }
+        // Keep the timeout short so a wedged cmux server cannot hang the jump.
+        // Applied to both send and recv. A failed read/write below makes us
+        // fall through to `return false`, letting the caller fall back to
+        // plain app activation.
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-        // Best-effort: activate the cmux app window.
+        // Build the JSON-RPC surface.focus request via JSONSerialization so a
+        // surfaceID containing a quote/backslash/control char cannot corrupt
+        // the payload (the previous string interpolation broke the JSON).
+        let requestID = 1
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "method": "surface.focus",
+            "params": ["surface_id": surfaceID],
+            "id": requestID,
+        ]
+        guard var requestData = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return false
+        }
+        requestData.append(0x0A)  // newline frame delimiter
+
+        let sent = requestData.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.send(fd, base, raw.count, 0)
+        }
+        guard sent == requestData.count else { return false }
+
+        // Read and parse the JSON-RPC reply. The server replies with a single
+        // newline-terminated JSON envelope; accumulate until we see a newline
+        // or the recv times out / closes. We only treat an explicit success
+        // (a `result` for our id, and no `error`) as a hit — a server-side
+        // surface-not-found arrives as an `error` object and must NOT be
+        // reported to the user as success.
+        var replyBuffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        readLoop: while replyBuffer.count < 64 * 1024 {
+            let received = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if received > 0 {
+                replyBuffer.append(contentsOf: chunk[0..<received])
+                if replyBuffer.contains(0x0A) {
+                    break readLoop
+                }
+            } else {
+                // 0 = peer closed, -1 = timeout/error. Stop reading.
+                break readLoop
+            }
+        }
+
+        guard cmuxReplyIndicatesSuccess(replyBuffer, requestID: requestID) else {
+            return false
+        }
+
+        // Reply confirmed the focus succeeded — bring the cmux window forward.
         try? openAction(["-b", "com.cmuxterm.app"])
 
         return true
+    }
+
+    /// Parses a (possibly multi-line) JSON-RPC reply buffer and returns true
+    /// only when it contains a successful response for `requestID`: a `result`
+    /// field present, no `error` field. An `error` reply (e.g. surface not
+    /// found) or an absent/unparseable reply returns false so the caller falls
+    /// back to plain app activation.
+    private func cmuxReplyIndicatesSuccess(_ buffer: Data, requestID: Int) -> Bool {
+        guard !buffer.isEmpty else { return false }
+
+        // The server frames replies with newlines; evaluate each complete line.
+        let lines = buffer.split(separator: 0x0A, omittingEmptySubsequences: true)
+        for line in lines {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
+                continue
+            }
+
+            // An error object means the request failed (surface not found, etc.).
+            if object["error"] != nil {
+                return false
+            }
+
+            // Match the response to our request id when the server echoes it,
+            // tolerating either an integer or a numeric/string encoding.
+            if let id = object["id"] {
+                let matches: Bool
+                if let intID = id as? Int {
+                    matches = intID == requestID
+                } else if let numID = id as? NSNumber {
+                    matches = numID.intValue == requestID
+                } else if let strID = id as? String {
+                    matches = strID == String(requestID)
+                } else {
+                    matches = false
+                }
+                if matches, object["result"] != nil {
+                    return true
+                }
+            } else if object["result"] != nil {
+                // Some servers omit the id echo; accept a bare result envelope.
+                return true
+            }
+        }
+
+        return false
     }
 
     private static func resolveCmuxSocketPath() -> String? {
