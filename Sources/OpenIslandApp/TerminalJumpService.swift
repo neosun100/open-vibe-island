@@ -66,7 +66,12 @@ struct TerminalJumpService {
         TerminalAppDescriptor(
             displayName: "Warp",
             bundleIdentifier: "dev.warp.Warp-Stable",
-            aliases: ["warp", "warpterminal"]
+            aliases: ["warp", "warpterminal", "warp preview", "warp-preview"],
+            // Warp Preview ships under a distinct bundle id but the same
+            // AppKit process name ("Warp") and identical menu/AX layout, so
+            // precision targeting works against either once we stop pinning
+            // the Stable bundle id. See `warpBundleIdentifiers`.
+            alternateBundleIdentifiers: ["dev.warp.Warp-Preview"]
         ),
         TerminalAppDescriptor(
             displayName: "WezTerm",
@@ -200,6 +205,18 @@ struct TerminalJumpService {
     /// cycling loop to terminate at the wrong tab.
     private static let warpTabCycleSettleDelay = 0.1
 
+    /// Warp bundle identifiers, Stable first then Preview. Precision
+    /// targeting (activation + frontmost wait + AX tab cycling) works
+    /// against whichever channel is installed/running because both share
+    /// the same AppKit process name and menu layout. Centralized here so
+    /// the activation, frontmost-check, and dispatch paths can no longer
+    /// drift to a single hardcoded id.
+    static let warpBundleIdentifiers = ["dev.warp.Warp-Stable", "dev.warp.Warp-Preview"]
+
+    /// AppKit process name shared by both Warp channels. Used for
+    /// `System Events` AX targeting (`tell process "Warp"`).
+    static let warpProcessName = "Warp"
+
     private let applicationResolver: ApplicationResolver
     private let appRunningChecker: AppRunningChecker
     private let openAction: OpenAction
@@ -227,8 +244,11 @@ struct TerminalJumpService {
             // Use NSWorkspace.frontmostApplication (live workspace state)
             // rather than NSRunningApplication.isActive (a cached property
             // updated via KVO that can lag the real frontmost transition).
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                == "dev.warp.Warp-Stable"
+            // Accept either Warp channel (Stable / Preview).
+            guard let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
+                return false
+            }
+            return TerminalJumpService.warpBundleIdentifiers.contains(frontID)
         }
     ) {
         self.applicationResolver = applicationResolver
@@ -354,8 +374,8 @@ struct TerminalJumpService {
                 if try jumpToTerminalTab(target) {
                     return "Focused the matching Terminal tab."
                 }
-            case "dev.warp.Warp-Stable":
-                return try jumpToWarpPane(target)
+            case let id where Self.warpBundleIdentifiers.contains(id):
+                return try jumpToWarpPane(target, bundleIdentifier: id)
             case "fun.tw93.kaku", "com.github.wez.wezterm":
                 if let cliPath = weztermFamilyCLIPath(for: descriptor.bundleIdentifier),
                    jumpToWeztermFamilyTerminal(target, cliPath: cliPath, bundleIdentifier: descriptor.bundleIdentifier) {
@@ -1034,9 +1054,30 @@ struct TerminalJumpService {
             }
         }
 
-        // Match by title.
+        // Match by title. The producer (agent hooks) sets paneTitle to a
+        // stable, fully-formed string (e.g. "Claude 1a2b3c4d"), so prefer
+        // normalized EXACT equality to avoid cross-binding distinct
+        // workspaces whose titles are prefixes of one another
+        // ("open-island" vs "open-island-2"). Tie-break deterministically
+        // by lowest paneID so repeated jumps land on the same pane.
+        // `.contains` is kept only as an explicit fuzzy fallback for the
+        // case where the terminal decorates the title (icons, cwd suffix).
         if !target.paneTitle.isEmpty {
-            if let matched = panes.first(where: { $0.title.contains(target.paneTitle) }) {
+            let wanted = Self.normalizeTitleForMatch(target.paneTitle)
+            let exact = panes
+                .filter { Self.normalizeTitleForMatch($0.title) == wanted }
+                .min(by: { $0.paneID < $1.paneID })
+            if let matched = exact {
+                if weztermFamilyActivatePane(cliPath: cliPath, paneID: matched.paneID) {
+                    try? openAction(["-b", bundleIdentifier])
+                    return true
+                }
+            }
+            // Fuzzy fallback: substring containment, deterministic by paneID.
+            let fuzzy = panes
+                .filter { $0.title.contains(target.paneTitle) }
+                .min(by: { $0.paneID < $1.paneID })
+            if let matched = fuzzy {
                 if weztermFamilyActivatePane(cliPath: cliPath, paneID: matched.paneID) {
                     try? openAction(["-b", bundleIdentifier])
                     return true
@@ -1105,13 +1146,20 @@ struct TerminalJumpService {
         }
     }
 
-    private func jumpToWarpPane(_ target: JumpTarget) throws -> String {
+    private func jumpToWarpPane(
+        _ target: JumpTarget,
+        bundleIdentifier: String = "dev.warp.Warp-Stable"
+    ) throws -> String {
+        // Activate whichever Warp channel was resolved (Stable / Preview).
         // 1. Always activate Warp first — this is the baseline behavior.
         //    `warpKeystroker.sendCmdShiftRightBracket()` also activates via
         //    AppleScript, but running `open -b` here ensures Warp is foreground
         //    even in the early-return branch below where no AppleScript ever
         //    fires.
-        try openAction(["-b", "dev.warp.Warp-Stable"])
+        let warpBundleID = Self.warpBundleIdentifiers.contains(bundleIdentifier)
+            ? bundleIdentifier
+            : "dev.warp.Warp-Stable"
+        try openAction(["-b", warpBundleID])
 
         // 2. If we don't have a mapped pane UUID, we're done. This happens
         //    when WarpSQLiteReader couldn't resolve the agent's cwd to a
@@ -1286,12 +1334,50 @@ struct TerminalJumpService {
         }
     }
 
+    /// Normalizes a title for EXACT match comparison: trims surrounding
+    /// whitespace/newlines and collapses internal runs of whitespace to a
+    /// single space. This makes equality robust to cosmetic spacing the
+    /// terminal may add without weakening it into substring matching.
+    static func normalizeTitleForMatch(_ value: String) -> String {
+        value
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// Escapes a string for safe embedding inside an AppleScript double-
+    /// quoted literal AND strips characters that would corrupt downstream
+    /// snapshot parsing.
+    ///
+    /// Two distinct hazards are handled:
+    ///   1. AppleScript literal injection — a `"` or `\` in the value can
+    ///      terminate the literal or escape the next char, breaking the
+    ///      compiled script (and historically enabling script injection).
+    ///   2. Snapshot delimiter / control corruption — snapshot output from
+    ///      sibling probes is framed with the ASCII field separator
+    ///      (`\u{1F}`) and record separator (`\u{1E}`), and parsed by
+    ///      splitting on them (see `TerminalJumpTargetResolver`,
+    ///      `ForegroundTerminalSessionProbe`). A pane title that contains a
+    ///      raw newline or one of those separators would silently split a
+    ///      record into the wrong number of fields. We strip all C0
+    ///      control characters (incl. `\n`, `\t`, `\u{1F}`, `\u{1E}`) and
+    ///      DEL so a hostile/odd title can't corrupt either layer.
     private func escapeAppleScript(_ value: String?) -> String {
         guard let value else {
             return ""
         }
 
-        return value
+        // Drop C0 control chars (U+0000…U+001F, includes the field/record
+        // separators and newline/tab) and DEL (U+007F). Replace each with a
+        // single space so word boundaries survive for fuzzy matching.
+        let sanitized = String(value.unicodeScalars.map { scalar -> Character in
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return " "
+            }
+            return Character(scalar)
+        })
+
+        return sanitized
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
     }

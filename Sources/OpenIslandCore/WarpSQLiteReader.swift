@@ -517,6 +517,38 @@ public struct WarpSQLiteReader: Sendable {
 
     // MARK: - Internal
 
+    /// Tracks whether the schema guard has logged a mismatch yet, so a
+    /// persistent Warp schema bump degrades observably (one log line)
+    /// instead of either silent failure or per-call log spam. Process-wide
+    /// and thread-safe.
+    private static let schemaMismatchLogged = WarpSchemaLogOnce()
+
+    /// Validated schema assumption (PINNED — Warp Stable, April 2026).
+    /// Every column/table the reader's queries touch must exist for
+    /// precision targeting to be trustworthy. If Warp renames or drops any
+    /// of these, the probe below fails and the reader disables itself
+    /// rather than returning silently-wrong panes. Update this map (and the
+    /// queries that depend on it) when intentionally adopting a new schema.
+    ///
+    ///   terminal_panes : uuid, cwd, id
+    ///   tabs           : id, window_id
+    ///   pane_nodes     : id, tab_id, is_leaf
+    ///   pane_leaves    : pane_node_id, is_focused
+    ///   blocks         : pane_leaf_uuid, block_id
+    ///   commands       : command, pwd, session_id, id
+    ///   windows        : id, active_tab_index
+    ///   app            : active_window_id
+    private static let requiredSchema: [(table: String, columns: [String])] = [
+        ("terminal_panes", ["uuid", "cwd", "id"]),
+        ("tabs", ["id", "window_id"]),
+        ("pane_nodes", ["id", "tab_id", "is_leaf"]),
+        ("pane_leaves", ["pane_node_id", "is_focused"]),
+        ("blocks", ["pane_leaf_uuid", "block_id"]),
+        ("commands", ["command", "pwd", "session_id", "id"]),
+        ("windows", ["id", "active_tab_index"]),
+        ("app", ["active_window_id"]),
+    ]
+
     private func openReadOnly() -> OpaquePointer? {
         var db: OpaquePointer?
         let flags: Int32 = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
@@ -526,6 +558,74 @@ public struct WarpSQLiteReader: Sendable {
         }
         // Set a short busy timeout so we don't hang if Warp is mid-transaction.
         sqlite3_busy_timeout(db, 60) // ms
+
+        // Schema guard: a Warp schema bump must degrade observably. If the
+        // tables/columns the queries below depend on are missing, close the
+        // handle, log once, and return nil so all precision targeting
+        // disables cleanly rather than producing silently-wrong results.
+        guard let db, Self.validateSchema(db: db) else {
+            if db != nil { sqlite3_close(db) }
+            Self.schemaMismatchLogged.runOnce {
+                NSLog("[OpenIsland] Warp SQLite schema mismatch at %@ — disabling Warp precision targeting. The on-disk schema no longer matches the pinned April-2026 assumption (see WarpSQLiteReader.requiredSchema).", self.databasePath)
+            }
+            return nil
+        }
         return db
+    }
+
+    /// Verifies every required table/column exists via `PRAGMA
+    /// table_info`. Returns true only when the full pinned schema is
+    /// present. Any SQLite-level failure on a probe is treated as a
+    /// mismatch (fail closed) so we never trust a partially-readable db.
+    private static func validateSchema(db: OpaquePointer) -> Bool {
+        for entry in requiredSchema {
+            guard let columns = columnNames(db: db, table: entry.table) else {
+                return false
+            }
+            for required in entry.columns where !columns.contains(required) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns the set of column names for `table` via `PRAGMA
+    /// table_info(table)`, or nil if the table does not exist / cannot be
+    /// read. The table name is interpolated (PRAGMA does not accept bound
+    /// parameters); it comes only from the hardcoded `requiredSchema`
+    /// table above, never user input, so there is no injection surface.
+    private static func columnNames(db: OpaquePointer, table: String) -> Set<String>? {
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+
+        var names: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            // PRAGMA table_info columns: 0=cid, 1=name, 2=type, ...
+            if let cName = sqlite3_column_text(stmt, 1) {
+                names.insert(String(cString: cName))
+            }
+        }
+        // An existing table always reports at least one column; an empty
+        // set means the table is absent → treat as mismatch.
+        return names.isEmpty ? nil : names
+    }
+}
+
+/// Minimal thread-safe one-shot latch so the schema-mismatch diagnostic
+/// fires at most once per process lifetime.
+private final class WarpSchemaLogOnce: @unchecked Sendable {
+    private var fired = false
+    private let lock = NSLock()
+
+    func runOnce(_ body: () -> Void) {
+        lock.lock()
+        let shouldRun = !fired
+        fired = true
+        lock.unlock()
+        if shouldRun {
+            body()
+        }
     }
 }
