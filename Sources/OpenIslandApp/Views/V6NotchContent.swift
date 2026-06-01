@@ -170,14 +170,18 @@ private struct AgentsGridWaitingTile: View {
     let color: Color
     let size: CGFloat
     let radius: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
     var body: some View {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
             .fill(color)
             .frame(width: size, height: size)
-            .opacity(pulse ? 1.0 : 0.35)
+            // Reduce Motion: render a steady mid-opacity tile instead of the
+            // perpetual breathing pulse (this glyph is always on screen).
+            .opacity(reduceMotion ? 0.7 : (pulse ? 1.0 : 0.35))
             .onAppear {
+                guard !reduceMotion else { return }
                 withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
                     pulse = true
                 }

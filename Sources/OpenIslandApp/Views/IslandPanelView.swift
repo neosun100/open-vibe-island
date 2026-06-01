@@ -109,6 +109,9 @@ struct IslandPanelView: View {
     @State private var keepsOpenedSurfaceMounted = false
     @State private var openedSurfaceMountGeneration: UInt64 = 0
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var isOpened: Bool {
         model.notchStatus == .opened
     }
@@ -387,12 +390,17 @@ struct IslandPanelView: View {
         HStack(spacing: Self.headerControlSpacing) {
             headerIconButton(
                 systemName: model.isSoundMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                tint: model.isSoundMuted ? .orange.opacity(0.92) : .white.opacity(0.62)
+                tint: model.isSoundMuted ? .orange.opacity(0.92) : .white.opacity(0.62),
+                accessibilityLabel: model.isSoundMuted ? "Unmute sound" : "Mute sound"
             ) {
                 model.toggleSoundMuted()
             }
 
-            headerIconButton(systemName: "gearshape.fill", tint: .white.opacity(0.62)) {
+            headerIconButton(
+                systemName: "gearshape.fill",
+                tint: .white.opacity(0.62),
+                accessibilityLabel: "Settings"
+            ) {
                 model.showSettings()
             }
 
@@ -417,10 +425,24 @@ struct IslandPanelView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: Self.headerControlButtonSize, height: Self.headerControlButtonSize)
-                .background(.white.opacity(0.08), in: Circle())
+                .background(headerControlButtonBackground)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel ?? systemName)
+    }
+
+    /// Floating header control chrome. Frosted glass (`.ultraThinMaterial`)
+    /// behind a low-opacity ink tint when transparency is allowed; a solid
+    /// ink fill otherwise. This is floating chrome, NOT the opaque pill body.
+    @ViewBuilder
+    private var headerControlButtonBackground: some View {
+        if reduceTransparency {
+            Circle().fill(.white.opacity(0.08))
+        } else {
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(Circle().fill(.white.opacity(0.08)))
+        }
     }
 
     private var openedContent: some View {
@@ -644,8 +666,10 @@ struct IslandPanelView: View {
                                 onJump: { model.jumpToSession(session) },
                                 onDismiss: session.isRemote ? { model.dismissSession(session.id) } : nil
                             )
+                            .transition(sessionRowTransition)
                         }
                     }
+                    .animation(sessionListMotion, value: section.sessions.map(\.id))
                 }
             }
 
@@ -653,6 +677,20 @@ struct IslandPanelView: View {
                 sessionPanelFooter
             }
         }
+    }
+
+    /// Row insert/remove transition for the session list. Slides + fades on
+    /// normal motion; a plain opacity fade when Reduce Motion is on.
+    private var sessionRowTransition: AnyTransition {
+        reduceMotion
+            ? .opacity
+            : .move(edge: .bottom).combined(with: .opacity)
+    }
+
+    /// Animation driving session insert/remove. Disabled under Reduce Motion
+    /// so rows pop in/out without spring travel.
+    private var sessionListMotion: Animation? {
+        reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)
     }
 
     private func notificationCardIdentity(for session: AgentSession) -> String {
@@ -1217,6 +1255,8 @@ private struct IslandSessionRow: View {
     @State private var detailOverride: Bool?
     @State private var replyText: String = ""
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         rowBody(referenceDate: referenceDate)
     }
@@ -1275,6 +1315,13 @@ private struct IslandSessionRow: View {
                 detailOverride = nil
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(rowAccessibilityLabel)
+    }
+
+    /// VoiceOver summary for a session row, e.g. "Claude session, Needs approval".
+    private var rowAccessibilityLabel: String {
+        "\(session.tool.displayName) session, \(session.phase.displayName)"
     }
 
     private func rowSummary(presence: IslandSessionPresence, showsDetail: Bool) -> some View {
@@ -1282,6 +1329,7 @@ private struct IslandSessionRow: View {
             if showsLeadingStatusIndicator {
                 statusIndicator(for: presence)
                     .frame(width: 20, alignment: .top)
+                    .accessibilityLabel(session.phase.displayName)
             }
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1886,18 +1934,29 @@ private struct IslandSessionRow: View {
         let tint = statusTint(for: presence)
         switch stateIndicator {
         case .animatedDot:
-            TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { context in
-                let pulse = presence == .running || isActionable
-                    ? (sin(context.date.timeIntervalSinceReferenceDate * 3.2) + 1) / 2
-                    : 0
+            if reduceMotion {
+                // Static dot — no 30fps sin() pulse for Reduce Motion users.
                 Circle()
                     .fill(tint)
                     .frame(width: 9, height: 9)
-                    .scaleEffect(1 + (pulse * 0.18))
-                    .shadow(color: tint.opacity(presence == .inactive ? 0 : 0.36 + (pulse * 0.26)), radius: 4 + (pulse * 3))
+                    .scaleEffect(1.0)
+                    .shadow(color: tint.opacity(presence == .inactive ? 0 : 0.36), radius: 4)
                     .padding(.top, 6)
+                    .frame(width: 10, height: 24, alignment: .top)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { context in
+                    let pulse = presence == .running || isActionable
+                        ? (sin(context.date.timeIntervalSinceReferenceDate * 3.2) + 1) / 2
+                        : 0
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 9, height: 9)
+                        .scaleEffect(1 + (pulse * 0.18))
+                        .shadow(color: tint.opacity(presence == .inactive ? 0 : 0.36 + (pulse * 0.26)), radius: 4 + (pulse * 3))
+                        .padding(.top, 6)
+                }
+                .frame(width: 10, height: 24, alignment: .top)
             }
-            .frame(width: 10, height: 24, alignment: .top)
         case .bar:
             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                 .fill(tint)

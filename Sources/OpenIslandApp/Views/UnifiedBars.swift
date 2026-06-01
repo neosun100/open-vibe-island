@@ -18,6 +18,8 @@ struct UnifiedBars: View {
     /// Ink color for bars / tick. Defaults to the v6 paper ink.
     var tint: Color = Color(red: 0xf1 / 255.0, green: 0xea / 255.0, blue: 0xd9 / 255.0)
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private static let box: CGFloat = 24
     private static let barWidth: CGFloat = 2.5
     private static let center: CGFloat = 12
@@ -28,15 +30,38 @@ struct UnifiedBars: View {
         Column(x: 16.25, idleH: 3, waveCycle: [4, 10, 4], waveDelay: 0.30, waitH: 10),
     ]
 
+    /// Representative frozen timestamp per mode, used when Reduce Motion is on.
+    /// Chosen so each mode renders a recognizable static silhouette:
+    /// - idle: t=0 → middle bar at mid-breath (0.7 opacity).
+    /// - running: t=0.225 → staggered wave mid-rise, bars at distinct heights.
+    /// - waiting: t=0 → leading bar dim / trailing bar bright, middle hidden.
+    private var staticFrameTime: TimeInterval {
+        switch mode {
+        case .running: return 0.225
+        case .idle, .waiting: return 0.0
+        }
+    }
+
     var body: some View {
-        TimelineView(.animation) { timeline in
+        if reduceMotion {
+            // Freeze the glyph: no TimelineView-driven redraws on the always-on
+            // menu-bar glyph. Render one representative frame per mode.
             Canvas { context, canvasSize in
                 withScaledContext(context, canvasSize) { ctx in
-                    drawBars(context: ctx, time: timeline.date.timeIntervalSinceReferenceDate)
+                    drawBars(context: ctx, time: staticFrameTime)
                 }
             }
+            .frame(width: size, height: size)
+        } else {
+            TimelineView(.animation) { timeline in
+                Canvas { context, canvasSize in
+                    withScaledContext(context, canvasSize) { ctx in
+                        drawBars(context: ctx, time: timeline.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+            }
+            .frame(width: size, height: size)
         }
-        .frame(width: size, height: size)
     }
 
     // MARK: - Drawing
