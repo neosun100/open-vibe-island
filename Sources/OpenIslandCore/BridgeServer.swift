@@ -206,8 +206,19 @@ public final class BridgeServer: @unchecked Sendable {
             let clientFileDescriptor = accept(listeningFileDescriptor, nil, nil)
 
             if clientFileDescriptor == -1 {
-                if errno == EAGAIN || errno == EWOULDBLOCK {
+                // Transient: no more pending connections (non-blocking listener)
+                // or an interrupted syscall — just stop draining this pass.
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
                     return
+                }
+
+                // Resource exhaustion (descriptor table full) is otherwise
+                // swallowed identically to EAGAIN, turning an fd leak into a
+                // silent accept stall. Surface it so it is diagnosable.
+                if errno == EMFILE || errno == ENFILE {
+                    FileHandle.standardError.write(
+                        Data("[OpenIsland] bridge: accept() hit fd exhaustion (errno \(errno)); dropping this accept pass\n".utf8)
+                    )
                 }
 
                 return
@@ -2508,7 +2519,7 @@ public final class BridgeServer: @unchecked Sendable {
     }
 
     private func hasSession(id: String) -> Bool {
-        localState.session(id: id) != nil || localState.session(id: id) != nil
+        localState.session(id: id) != nil || stateSnapshot.session(id: id) != nil
     }
 
     private func send(_ envelope: BridgeEnvelope, to clientID: UUID) {
