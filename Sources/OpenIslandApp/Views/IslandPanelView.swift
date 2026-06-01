@@ -1813,20 +1813,66 @@ private struct IslandSessionRow: View {
                     .buttonStyle(IslandActionButtonStyle(kind: .secondary, expands: true))
                 Button(session.permissionRequest?.primaryActionTitle ?? lang.t("approval.allowOnce")) { onApprove?(.allowOnce) }
                     .buttonStyle(IslandActionButtonStyle(kind: .warning, expands: true))
-                if let toolName = session.permissionRequest?.toolName {
-                    Button(lang.t("approval.alwaysAllow", toolName)) {
-                        let rule = ClaudePermissionRuleValue(toolName: toolName)
-                        let update = ClaudePermissionUpdate.addRules(
-                            destination: .session,
-                            rules: [rule],
-                            behavior: .allow
-                        )
-                        onApprove?(.allowWithUpdates([update]))
+                if let updates = alwaysAllowUpdates, let title = alwaysAllowTitle {
+                    Button(title) {
+                        onApprove?(.allowWithUpdates(updates))
                     }
                     .buttonStyle(IslandActionButtonStyle(kind: .primary, expands: true))
                 }
             }
         }
+    }
+
+    // MARK: - Always-allow derivation
+    //
+    // The third approval button (“always allow”) is driven off the real
+    // `PermissionRequest` the session carries. When the request supplies its
+    // own `suggestedUpdates`, those are posted back verbatim — that path is
+    // agent-agnostic. Only when the request has no suggested updates but does
+    // name a tool (the Claude-style shape) do we synthesize the session rule
+    // that this card used to hardcode. Non-Claude requests without suggested
+    // updates simply hide the button instead of showing a wrong option.
+    //
+    // In all cases the bridge action remains `.allowWithUpdates(_:)`, so what
+    // gets posted over the bridge is unchanged — only which updates / label.
+    private var alwaysAllowUpdates: [ClaudePermissionUpdate]? {
+        guard let request = session.permissionRequest else { return nil }
+
+        if !request.suggestedUpdates.isEmpty {
+            return request.suggestedUpdates
+        }
+
+        guard let toolName = request.toolName, !toolName.isEmpty else {
+            return nil
+        }
+
+        let rule = ClaudePermissionRuleValue(toolName: toolName)
+        return [
+            ClaudePermissionUpdate.addRules(
+                destination: .session,
+                rules: [rule],
+                behavior: .allow
+            ),
+        ]
+    }
+
+    private var alwaysAllowTitle: String? {
+        // Only show a title when there is actually something to always-allow.
+        guard alwaysAllowUpdates != nil else { return nil }
+
+        if let toolName = session.permissionRequest?.toolName, !toolName.isEmpty {
+            return lang.t("approval.alwaysAllow", toolName)
+        }
+
+        // The request supplied its own suggested updates but no tool name to
+        // interpolate (e.g. a non-Claude agent). Interpolate the request's own
+        // title so the label still reflects the real request rather than a
+        // hardcoded Claude-shaped one.
+        let descriptor = session.permissionRequest?.title.trimmedForNotificationCard ?? ""
+        if !descriptor.isEmpty {
+            return lang.t("approval.alwaysAllow", descriptor)
+        }
+        return nil
     }
 
     // MARK: - Question action area
