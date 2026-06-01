@@ -6,6 +6,35 @@ public final class ClaudeTranscriptDiscovery: @unchecked Sendable {
         var modifiedAt: Date
     }
 
+    // Hoisted formatters: ISO8601DateFormatter init is comparatively
+    // expensive and `parseTimestamp` runs once per JSONL line across up to
+    // `maxFiles` multi-hundred-MB transcripts, so allocating per line was a
+    // real hot-path cost. A default ISO8601DateFormatter only parses
+    // `.withInternetDateTime` and returns nil for the fractional-second form
+    // Claude actually writes ("2026-06-01T08:09:01.706Z"), which silently
+    // defeated transcript-derived `updatedAt`. Try fractional first, then
+    // fall back to the non-fractional form.
+    // `ISO8601DateFormatter` is not `Sendable`, but once configured it is
+    // only ever used here for read-only `date(from:)` parsing, which Apple's
+    // date formatters support concurrently. `nonisolated(unsafe)` asserts
+    // that contract to satisfy Swift 6 strict concurrency.
+    nonisolated(unsafe) private static let fractionalTimestampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    nonisolated(unsafe) private static let plainTimestampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    static func parseTimestamp(_ text: String) -> Date? {
+        fractionalTimestampFormatter.date(from: text)
+            ?? plainTimestampFormatter.date(from: text)
+    }
+
     public static var defaultRootURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects", isDirectory: true)
@@ -104,7 +133,7 @@ public final class ClaudeTranscriptDiscovery: @unchecked Sendable {
             }
 
             if let timestampText = object["timestamp"] as? String,
-               let timestamp = ISO8601DateFormatter().date(from: timestampText) {
+               let timestamp = Self.parseTimestamp(timestampText) {
                 updatedAt = timestamp
             }
 
