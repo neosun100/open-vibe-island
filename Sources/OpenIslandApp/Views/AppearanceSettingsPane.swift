@@ -996,7 +996,8 @@ private struct SessionListPanelPreview: View {
                 title: lang.t("island.sessionOverview.total"),
                 compactTitle: "",
                 tint: nil,
-                compact: compact
+                compact: compact,
+                isTotal: true
             )
             if waitingCount > 0 {
                 previewSessionOverviewMetric(
@@ -1044,7 +1045,8 @@ private struct SessionListPanelPreview: View {
         title: String,
         compactTitle: String,
         tint: Color?,
-        compact: Bool
+        compact: Bool,
+        isTotal: Bool = false
     ) -> some View {
         HStack(spacing: 4) {
             if let tint {
@@ -1053,7 +1055,7 @@ private struct SessionListPanelPreview: View {
                     .frame(width: 5.5, height: 5.5)
             }
 
-            let label = title == "total"
+            let label = isTotal
                 ? (compact ? "\(count)" : "\(count) \(title)")
                 : "\(count) \(compact ? compactTitle : title)"
 

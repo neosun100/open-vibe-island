@@ -36,6 +36,14 @@
 "settings.general.uninstallConfirmAction" = "Uninstall";
 "settings.general.uninstallConfirmMessage.claude" = "This will remove Open Island hooks from Claude Code. You can reinstall them at any time.";
 "settings.general.uninstallConfirmMessage.codex" = "This will remove Open Island hooks from Codex. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.openCode" = "This will remove the Open Island plugin from ~/.config/opencode/plugins/. You can reinstall it at any time.";
+"settings.general.uninstallConfirmMessage.qoder" = "This will remove Open Island hooks from ~/.qoder/settings.json. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.qwenCode" = "This will remove Open Island hooks from ~/.qwen/settings.json. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.factory" = "This will remove Open Island hooks from ~/.factory/settings.json. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.codebuddy" = "This will remove Open Island hooks from ~/.codebuddy/settings.json. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.cursor" = "This will remove Open Island hooks from ~/.cursor/hooks.json. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.gemini" = "This will remove Open Island hooks from ~/.gemini/settings.json. You can reinstall them at any time.";
+"settings.general.uninstallConfirmMessage.kimi" = "This will remove Open Island hooks from ~/.kimi/config.toml. You can reinstall them at any time.";
 "settings.general.uninstallConfirmMessage.claudeUsage" = "This will remove the Claude usage bridge. You can reinstall it at any time.";
 "settings.general.cancel" = "Cancel";
 "settings.general.language" = "Language";

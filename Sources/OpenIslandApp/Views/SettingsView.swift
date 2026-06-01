@@ -66,6 +66,23 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .about:                                                  .app
         }
     }
+
+    /// Whether this tab should be surfaced in the sidebar. Unfinished panes
+    /// (Shortcuts, Lab) only route to a "coming soon" placeholder, so they are
+    /// hidden from the shipping build and only shown in DEBUG. The enum cases
+    /// are retained for in-progress work and direct navigation.
+    var isSurfacedInSidebar: Bool {
+        switch self {
+        case .shortcuts, .lab:
+            #if DEBUG
+            return true
+            #else
+            return false
+            #endif
+        default:
+            return true
+        }
+    }
 }
 
 enum SettingsSection: String, CaseIterable {
@@ -82,7 +99,7 @@ enum SettingsSection: String, CaseIterable {
     }
 
     var tabs: [SettingsTab] {
-        SettingsTab.allCases.filter { $0.section == self }
+        SettingsTab.allCases.filter { $0.section == self && $0.isSurfacedInSidebar }
     }
 }
 
@@ -114,15 +131,18 @@ struct SettingsView: View {
     private var sidebar: some View {
         List(selection: $selectedTab) {
             ForEach(SettingsSection.allCases, id: \.self) { section in
-                Section(section.header(lang)) {
-                    ForEach(section.tabs) { tab in
-                        Label {
-                            Text(tab.label(lang))
-                        } icon: {
-                            Image(systemName: tab.icon)
-                                .foregroundStyle(tab.iconColor)
+                let tabs = section.tabs
+                if !tabs.isEmpty {
+                    Section(section.header(lang)) {
+                        ForEach(tabs) { tab in
+                            Label {
+                                Text(tab.label(lang))
+                            } icon: {
+                                Image(systemName: tab.icon)
+                                    .foregroundStyle(tab.iconColor)
+                            }
+                            .tag(tab)
                         }
-                        .tag(tab)
                     }
                 }
             }
@@ -206,7 +226,6 @@ struct GeneralSettingsPane: View {
             }
 
             Section(lang.t("settings.general.behavior")) {
-                Toggle(lang.t("settings.general.autoCollapse"), isOn: .constant(true))
                 Toggle(lang.t("settings.general.showDockIcon"), isOn: Binding(
                     get: { model.showDockIcon },
                     set: { model.showDockIcon = $0 }
@@ -480,7 +499,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove the Open Island plugin from ~/.config/opencode/plugins/.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.openCode"))
                 }
 
                 hookRow(
@@ -497,7 +516,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove Open Island hooks from ~/.qoder/settings.json.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.qoder"))
                 }
 
                 hookRow(
@@ -514,7 +533,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove Open Island hooks from ~/.qwen/settings.json.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.qwenCode"))
                 }
 
                 hookRow(
@@ -531,7 +550,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove Open Island hooks from ~/.factory/settings.json.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.factory"))
                 }
 
                 hookRow(
@@ -548,7 +567,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove Open Island hooks from ~/.codebuddy/settings.json.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.codebuddy"))
                 }
 
                 hookRow(
@@ -566,7 +585,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove the Open Island hooks from ~/.cursor/hooks.json.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.cursor"))
                 }
 
                 hookRow(
@@ -583,7 +602,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove Open Island hooks from ~/.gemini/settings.json.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.gemini"))
                 }
 
                 hookRow(
@@ -600,7 +619,7 @@ struct SetupSettingsPane: View {
                     }
                     Button(lang.t("settings.general.cancel"), role: .cancel) {}
                 } message: {
-                    Text("This will remove Open Island hooks from ~/.kimi/config.toml.")
+                    Text(lang.t("settings.general.uninstallConfirmMessage.kimi"))
                 }
             }
 
