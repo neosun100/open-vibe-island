@@ -40,6 +40,7 @@ public enum BridgeTransportError: Error, LocalizedError {
     case alreadyConnected
     case notConnected
     case malformedEnvelope
+    case lineTooLong
     case responseTimedOut
     case listenerFailed(String)
     case socketPathTooLong
@@ -53,6 +54,8 @@ public enum BridgeTransportError: Error, LocalizedError {
             "The bridge client is not connected."
         case .malformedEnvelope:
             "The bridge transport received malformed data."
+        case .lineTooLong:
+            "The bridge transport received a line exceeding the maximum allowed size."
         case .responseTimedOut:
             "The local bridge timed out while waiting for a response."
         case let .listenerFailed(message):
@@ -318,6 +321,13 @@ public enum BridgeCodec {
         return data
     }
 
+    /// Hard cap on a single un-terminated line (and thus the accumulated
+    /// buffer). Any local process that can open the socket could otherwise
+    /// stream bytes with no newline and grow app memory without bound — a
+    /// trivial memory-exhaustion DoS. Bridge envelopes are tiny; 4 MB is
+    /// orders of magnitude above any legitimate frame.
+    public static let maxLineByteCount = 4 * 1024 * 1024
+
     public static func decodeLines(from buffer: inout Data) throws -> [BridgeEnvelope] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -338,6 +348,13 @@ public enum BridgeCodec {
             } catch {
                 throw BridgeTransportError.malformedEnvelope
             }
+        }
+
+        // No newline yet but the buffer already exceeds the cap: the peer is
+        // either malfunctioning or hostile. Surface as a transport error so
+        // the caller drops the connection instead of buffering unboundedly.
+        if buffer.count > maxLineByteCount {
+            throw BridgeTransportError.lineTooLong
         }
 
         return messages

@@ -115,12 +115,20 @@ public final class WatchHTTPEndpoint: @unchecked Sendable {
     private static let serviceType = "_openisland._tcp"
     private static let pairingCodeLength = 4
     private static let pairingCodeExpiry: TimeInterval = 120 // 2 minutes
+    /// A 4-digit code is only 10,000 possibilities; over a 120s window that is
+    /// trivially brute-forceable on a LAN. After this many failed guesses we
+    /// rotate the code (invalidating the attacker's progress) and refuse
+    /// pairing until the lockout window passes.
+    private static let maxPairingAttempts = 5
+    private static let pairingLockoutDuration: TimeInterval = 60
 
     private let queue = DispatchQueue(label: "app.openisland.watch.http", qos: .userInitiated)
 
     // Pairing state
     private var currentPairingCode: String = ""
     private var pairingCodeGeneratedAt: Date = .distantPast
+    private var failedPairingAttempts = 0
+    private var pairingLockedUntil: Date = .distantPast
     private var validTokens: Set<String> = []
 
     // SSE connections
@@ -309,6 +317,12 @@ public final class WatchHTTPEndpoint: @unchecked Sendable {
             return
         }
 
+        // Brute-force lockout: refuse pairing entirely while locked out.
+        if Date() < pairingLockedUntil {
+            sendHTTPResponse(connection: connection, status: "429 Too Many Requests", body: #"{"error":"too many attempts, try again later"}"#)
+            return
+        }
+
         // Check if pairing code expired
         if Date().timeIntervalSince(pairingCodeGeneratedAt) > Self.pairingCodeExpiry {
             regeneratePairingCodeUnsafe()
@@ -317,6 +331,17 @@ public final class WatchHTTPEndpoint: @unchecked Sendable {
         }
 
         guard request.code == currentPairingCode else {
+            failedPairingAttempts += 1
+            if failedPairingAttempts >= Self.maxPairingAttempts {
+                // Rotate the code (invalidating any partial brute-force) and
+                // lock pairing for the lockout window.
+                regeneratePairingCodeUnsafe()
+                pairingLockedUntil = Date().addingTimeInterval(Self.pairingLockoutDuration)
+                failedPairingAttempts = 0
+                Self.logger.error("Pairing locked out after repeated failed attempts")
+                sendHTTPResponse(connection: connection, status: "429 Too Many Requests", body: #"{"error":"too many attempts, try again later"}"#)
+                return
+            }
             sendHTTPResponse(connection: connection, status: "403 Forbidden", body: #"{"error":"invalid pairing code"}"#)
             return
         }
@@ -324,6 +349,10 @@ public final class WatchHTTPEndpoint: @unchecked Sendable {
         // Generate token
         let token = UUID().uuidString
         validTokens.insert(token)
+
+        // Successful pair — clear brute-force state.
+        failedPairingAttempts = 0
+        pairingLockedUntil = .distantPast
 
         // Regenerate pairing code after successful pair
         regeneratePairingCodeUnsafe()
