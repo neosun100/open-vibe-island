@@ -284,6 +284,10 @@ struct IslandPanelView: View {
         )
         .scaleEffect(isPopping ? 1.04 : 1, anchor: .top)
         .animation(popAnimation, value: isPopping)
+        // Subtle elevation on the closed pill (closed insets 12h / 14b budget
+        // for this). Only meaningful off the physical notch, where the pill
+        // does not visually merge into the black notch cutout.
+        .shadow(color: .black.opacity(isExternalDisplayPlacement ? 0.35 : 0), radius: 8, x: 0, y: 4)
     }
 
     // MARK: - Opened surface
@@ -302,6 +306,11 @@ struct IslandPanelView: View {
             surfaceShape
                 .fill(V6Palette.ink)
                 .frame(width: surfaceWidth, height: surfaceHeight)
+                // Two-layer elevation so the panel reads as a real floating
+                // surface instead of flat ink. Insets reserved by
+                // IslandChromeMetrics (18h / 22b) already budget for this.
+                .shadow(color: .black.opacity(0.5), radius: 4, x: 0, y: 2)
+                .shadow(color: .black.opacity(0.25), radius: 18, x: 0, y: 10)
 
             VStack(spacing: 0) {
                 openedHeaderContent
@@ -2535,6 +2544,8 @@ private struct IslandCompactButtonStyle: ButtonStyle {
                 in: Capsule()
             )
             .opacity(configuration.isPressed ? 0.7 : 1)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
     }
 }
 
@@ -2564,6 +2575,8 @@ private struct IslandActionButtonStyle: ButtonStyle {
                     .strokeBorder(strokeColor, lineWidth: 1)
             )
             .opacity(configuration.isPressed ? 0.82 : 1)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
     }
 
     private var foregroundColor: Color {
