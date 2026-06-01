@@ -2,20 +2,55 @@ import Foundation
 
 public enum CursorTranscriptReader {
     /// Extracts the initial user prompt from a Cursor agent transcript JSONL file.
-    /// Reads only the first few KB of the file for efficiency.
+    /// Reads incrementally until the first newline (bounded), so a long first
+    /// line isn't silently truncated and a multibyte UTF-8 char straddling a
+    /// read boundary isn't lost.
     public static func initialUserPrompt(at path: String, limit: Int = 200) -> String? {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { handle.closeFile() }
 
-        let data = handle.readData(ofLength: 32_768)
-        guard !data.isEmpty,
-              let text = String(data: data, encoding: .utf8) else { return nil }
+        let newline = UInt8(ascii: "\n")
+        let chunkSize = 32_768
+        let maxBytes = 1_024 * 1_024  // bound the first-line read at 1 MB
 
-        guard let newlineIndex = text.firstIndex(of: "\n") else {
-            return extractPrompt(from: text, limit: limit)
+        var buffer = Data()
+        while buffer.count < maxBytes {
+            let chunk = handle.readData(ofLength: chunkSize)
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            if buffer.firstIndex(of: newline) != nil { break }
         }
 
-        return extractPrompt(from: String(text[..<newlineIndex]), limit: limit)
+        guard !buffer.isEmpty else { return nil }
+
+        // Slice up to the first newline if present, else use the whole buffer.
+        let lineBytes: Data
+        if let newlineIndex = buffer.firstIndex(of: newline) {
+            lineBytes = buffer[buffer.startIndex..<newlineIndex]
+        } else {
+            lineBytes = buffer
+        }
+
+        guard let text = decodeUTF8Tolerant(lineBytes) else { return nil }
+        return extractPrompt(from: text, limit: limit)
+    }
+
+    /// Decodes UTF-8, tolerating a trailing multibyte sequence truncated at a
+    /// read boundary by trimming up to 3 trailing bytes back to a valid
+    /// boundary. Returns nil only if the content is genuinely undecodable.
+    private static func decodeUTF8Tolerant(_ data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        var trimmed = data
+        for _ in 0..<3 {
+            guard !trimmed.isEmpty else { break }
+            trimmed = trimmed.dropLast()
+            if let text = String(data: trimmed, encoding: .utf8) {
+                return text
+            }
+        }
+        return nil
     }
 
     private static func extractPrompt(from jsonLine: String, limit: Int) -> String? {

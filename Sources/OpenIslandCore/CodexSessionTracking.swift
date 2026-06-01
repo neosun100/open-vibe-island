@@ -430,9 +430,14 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
     private func extractCompleteLines(from buffer: inout Data) -> [String] {
         let newline = UInt8(ascii: "\n")
         var lines: [String] = []
+        // `firstIndex` returns an ABSOLUTE index. After repeated
+        // `removeSubrange` the Data base may be non-zero, so slice and
+        // consume relative to `buffer.startIndex` explicitly (matching
+        // CodexAppServer.handleIncomingData) instead of assuming base 0.
         while let newlineIndex = buffer.firstIndex(of: newline) {
-            let lineData = buffer.prefix(upTo: newlineIndex)
-            buffer.removeSubrange(...newlineIndex)
+            let lineData = buffer[buffer.startIndex..<newlineIndex]
+            let consumeUpTo = buffer.index(after: newlineIndex)
+            defer { buffer.removeSubrange(buffer.startIndex..<consumeUpTo) }
             guard !lineData.isEmpty else { continue }
             lines.append(String(decoding: lineData, as: UTF8.self))
         }
@@ -1194,6 +1199,13 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
 
     public var eventHandler: (@Sendable (AgentEvent) -> Void)?
 
+    /// Max bytes ingested from a single rollout file per poll tick. Bounds
+    /// the worst case after a truncation reset or large append; the rest is
+    /// picked up on subsequent ticks via offset bookkeeping.
+    private static let maxPollReadBytes = 8 * 1_024 * 1_024
+    /// Per-`read(upToCount:)` chunk inside the bounded poll loop.
+    private static let pollChunkSize = 256 * 1_024
+
     private let pollInterval: TimeInterval
     private let initialReadLimit: UInt64
     private let initialPromptBootstrapLimit: UInt64
@@ -1301,7 +1313,26 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
 
         do {
             try fileHandle.seek(toOffset: observation.offset)
-            let data = try fileHandle.readToEnd() ?? Data()
+            // Cap how much we ingest per tick. `readToEnd()` re-slurps the
+            // entire tail every 3s poll — pathological right after a
+            // truncation reset (offset->0) or a multi-MB append. Read at
+            // most `maxPollReadBytes` in a bounded chunk loop and leave the
+            // remainder for the next tick; offset advances by exactly what
+            // was consumed so no bytes are lost or double-read.
+            var data = Data()
+            var bytesRemaining = Self.maxPollReadBytes
+            while bytesRemaining > 0 {
+                let chunkSize = min(bytesRemaining, Self.pollChunkSize)
+                guard let chunk = try fileHandle.read(upToCount: chunkSize),
+                      !chunk.isEmpty else {
+                    break
+                }
+                data.append(chunk)
+                bytesRemaining -= chunk.count
+                if chunk.count < chunkSize {
+                    break  // reached current EOF
+                }
+            }
             guard !data.isEmpty else {
                 return []
             }
@@ -1337,9 +1368,14 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
         let newline = UInt8(ascii: "\n")
         var lines: [String] = []
 
+        // `firstIndex` is an ABSOLUTE index into the Data; after repeated
+        // `removeSubrange` the base is non-zero. Slice and consume relative
+        // to `buffer.startIndex` (matching CodexAppServer.handleIncomingData)
+        // rather than assuming a base-0 slice, which is fragile under reuse.
         while let newlineIndex = buffer.firstIndex(of: newline) {
-            let lineData = buffer.prefix(upTo: newlineIndex)
-            buffer.removeSubrange(...newlineIndex)
+            let lineData = buffer[buffer.startIndex..<newlineIndex]
+            let consumeUpTo = buffer.index(after: newlineIndex)
+            defer { buffer.removeSubrange(buffer.startIndex..<consumeUpTo) }
 
             guard !lineData.isEmpty else {
                 continue
@@ -1470,7 +1506,10 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
             return
         }
 
-        buffer.removeSubrange(...newlineIndex)
+        // `newlineIndex` is absolute; consume through it relative to the
+        // current base rather than assuming a base-0 slice.
+        let consumeUpTo = buffer.index(after: newlineIndex)
+        buffer.removeSubrange(buffer.startIndex..<consumeUpTo)
     }
 }
 

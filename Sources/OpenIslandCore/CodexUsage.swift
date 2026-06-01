@@ -121,24 +121,78 @@ public enum CodexUsageLoader {
     }
 
     private static func loadLatestSnapshot(from fileURL: URL, modifiedAt: Date) -> CodexUsageSnapshot? {
-        guard let contents = try? String(contentsOf: fileURL, encoding: .utf8) else {
+        // Rate-limit `token_count` events are written near the end of the
+        // rollout, so read the tail in expanding windows instead of slurping
+        // the whole file into one String (which on a multi-MB transcript
+        // allocates the entire contents up front). We scan complete lines
+        // within each window and keep the LAST matching snapshot — identical
+        // "latest wins" semantics to the previous enumerateLines pass, since
+        // the last match lives at/near EOF. If a window yields nothing we
+        // widen it (up to the full file) before giving up.
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        guard fileSize > 0 else {
             return nil
         }
 
-        var latestSnapshot: CodexUsageSnapshot?
-        contents.enumerateLines { line, _ in
-            guard let snapshot = snapshot(
-                from: line,
-                filePath: fileURL.path,
-                fallbackTimestamp: modifiedAt
-            ) else {
-                return
+        let newline = UInt8(ascii: "\n")
+        var windowSize: UInt64 = min(fileSize, 256 * 1_024)
+
+        while true {
+            let startOffset = fileSize > windowSize ? fileSize - windowSize : 0
+            guard (try? handle.seek(toOffset: startOffset)) != nil,
+                  let data = try? handle.readToEnd(), !data.isEmpty else {
+                return nil
             }
 
-            latestSnapshot = snapshot
-        }
+            // Drop a leading partial line unless we're at the true start of
+            // file, so we never decode a JSON fragment.
+            var scanStart = data.startIndex
+            if startOffset > 0, let firstNewline = data.firstIndex(of: newline) {
+                scanStart = data.index(after: firstNewline)
+            }
 
-        return latestSnapshot
+            var latestSnapshot: CodexUsageSnapshot?
+            var lineStart = scanStart
+            var cursor = scanStart
+            while cursor < data.endIndex {
+                if data[cursor] == newline {
+                    if lineStart < cursor,
+                       let line = String(data: data[lineStart..<cursor], encoding: .utf8),
+                       let found = snapshot(
+                           from: line,
+                           filePath: fileURL.path,
+                           fallbackTimestamp: modifiedAt
+                       ) {
+                        latestSnapshot = found
+                    }
+                    lineStart = data.index(after: cursor)
+                }
+                cursor = data.index(after: cursor)
+            }
+            // Trailing line without a terminating newline (rollout still
+            // being appended).
+            if lineStart < data.endIndex,
+               let line = String(data: data[lineStart..<data.endIndex], encoding: .utf8),
+               let found = snapshot(
+                   from: line,
+                   filePath: fileURL.path,
+                   fallbackTimestamp: modifiedAt
+               ) {
+                latestSnapshot = found
+            }
+
+            if latestSnapshot != nil || startOffset == 0 {
+                return latestSnapshot
+            }
+
+            // No match in this window and more file remains — widen.
+            windowSize = min(fileSize, windowSize * 4)
+        }
     }
 
     private static func snapshot(
